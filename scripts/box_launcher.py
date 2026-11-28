@@ -230,7 +230,7 @@ except Exception as _e:
     # pythonnet 真正初始化在 webview.start() 里（见文件末尾，那里也做了兜底）。
     _startup_fail(f"{type(_e).__name__}: {_e}")
 
-VERSION = "4.1.5"
+VERSION = "4.1.6"
 
 # ---------- OCR 服务商（豆包 / 千问 自由切换） ----------
 # 每个服务商独立保存一组凭据（API Key / Base URL / 模型名），切换后各自记住，
@@ -727,7 +727,7 @@ def _load_cfg():
                  "BAIDU_API_KEY", "BAIDU_SECRET_KEY", "BAIDU_MODEL", "BAIDU_BASE_URL", "BAIDU_AUTO_FALLBACK",
                  "DEEPSEEK_API_KEY", "DEEPSEEK_MODEL", "DEEPSEEK_BASE_URL",
                  "PROMPT_OCR", "PROMPT_POST", "PROMPT_POST_PLAIN", "PROMPT_POST_HISTORY", "PROMPT_POST_PLAIN_HISTORY",
-                 "CITATION_FORMAT", "KEEP_TRADITIONAL", "EYE_CARE", "RENAME_POLICY",
+                 "CITATION_FORMAT", "KEEP_TRADITIONAL", "EYE_CARE", "THEME", "RENAME_POLICY",
                  "OCR_CONCURRENCY", "OCR_TEMPERATURE", "OCR_IMAGE_FORMAT")
     if os.path.exists(p):
         try:
@@ -770,7 +770,7 @@ def _ensure_blank_config():
                              "BAIDU_API_KEY", "BAIDU_SECRET_KEY", "BAIDU_MODEL", "BAIDU_BASE_URL", "BAIDU_AUTO_FALLBACK",
                              "DEEPSEEK_API_KEY", "DEEPSEEK_MODEL", "DEEPSEEK_BASE_URL",
                              "PROMPT_OCR", "PROMPT_POST", "PROMPT_POST_PLAIN", "PROMPT_POST_HISTORY", "PROMPT_POST_PLAIN_HISTORY",
-                             "CITATION_FORMAT", "KEEP_TRADITIONAL", "EYE_CARE", "RENAME_POLICY")}
+                             "CITATION_FORMAT", "KEEP_TRADITIONAL", "EYE_CARE", "THEME", "RENAME_POLICY")}
     blank["BOX_OCR_PROVIDER"] = "doubao"
     blank["AUTO_UPDATE"] = False
     try:
@@ -789,7 +789,7 @@ def _cfg_status(cfg, explicit):
             "BAIDU_API_KEY", "BAIDU_SECRET_KEY", "BAIDU_MODEL", "BAIDU_BASE_URL", "BAIDU_AUTO_FALLBACK",
             "DEEPSEEK_API_KEY", "DEEPSEEK_MODEL", "DEEPSEEK_BASE_URL",
             "PROMPT_OCR", "PROMPT_POST", "PROMPT_POST_PLAIN", "PROMPT_POST_HISTORY", "PROMPT_POST_PLAIN_HISTORY",
-            "CITATION_FORMAT", "KEEP_TRADITIONAL", "EYE_CARE", "RENAME_POLICY")
+            "CITATION_FORMAT", "KEEP_TRADITIONAL", "EYE_CARE", "THEME", "RENAME_POLICY")
     return {k: (k in explicit) for k in keys}
 
 
@@ -3348,8 +3348,18 @@ class Handler(BaseHTTPRequestHandler):
             _cmd += [script, *extra]
             r = subprocess.run(_cmd, cwd=HERE,
                                capture_output=True, text=True, env=env, timeout=900)
+            # 有用户环境出现 r.stdout/r.stderr 为 None 导致此处切片抛
+            # 'NoneType' object is not subscriptable，掩盖子进程真实错误。
+            # 兜底为空串，并把运行时类型/内容摘要写探针日志，便于定位该异常环境。
+            _so = r.stdout or ""
+            _se = r.stderr or ""
+            if not isinstance(r.stdout, str) or not isinstance(r.stderr, str):
+                _probe_log("SUBPROC_STREAM_TYPE name=%s rc=%s stdout_type=%s stderr_type=%s "
+                           "stdout_head=%r stderr_head=%r"
+                           % (name, r.returncode, type(r.stdout).__name__, type(r.stderr).__name__,
+                              _so[:120], _se[:120]))
             res = {"ok": r.returncode == 0, "returncode": r.returncode,
-                   "stdout": r.stdout[-4000:], "stderr": r.stderr[-2000:]}
+                   "stdout": _so[-4000:], "stderr": _se[-2000:]}
             if r.returncode != 0:
                 # 失败原因要给前端能显示的字段：取 stderr/stdout 末几行，否则用户只看到空的「失败:」
                 tail = "\n".join((r.stderr or "").strip().split("\n")[-3:]) \
@@ -3431,8 +3441,8 @@ class Handler(BaseHTTPRequestHandler):
                                     cwd=RUNTIME_DIR, capture_output=True, text=True, env=env, timeout=600)
                 out["steps"].append({"step": "extract", "ok": r1.returncode == 0,
                                      "returncode": r1.returncode})
-                out["stdout"] += r1.stdout[-4000:] + "\n"
-                out["stderr"] += r1.stderr[-2000:] + "\n"
+                out["stdout"] += (r1.stdout or "")[-4000:] + "\n"
+                out["stderr"] += (r1.stderr or "")[-2000:] + "\n"
                 if r1.returncode != 0:
                     out["ok"] = False
                     out["error"] = "抽图步骤失败，已停止"
@@ -3493,7 +3503,7 @@ class Handler(BaseHTTPRequestHandler):
                    "BAIDU_API_KEY", "BAIDU_SECRET_KEY", "BAIDU_MODEL", "BAIDU_BASE_URL", "BAIDU_AUTO_FALLBACK",
                    "DEEPSEEK_API_KEY", "DEEPSEEK_MODEL", "DEEPSEEK_BASE_URL",
                    "PROMPT_OCR", "PROMPT_POST", "PROMPT_POST_PLAIN", "PROMPT_POST_HISTORY", "PROMPT_POST_PLAIN_HISTORY",
-                   "CITATION_FORMAT", "KEEP_TRADITIONAL", "EYE_CARE",
+                   "CITATION_FORMAT", "KEEP_TRADITIONAL", "EYE_CARE", "THEME",
                    "DATA_DIR", "RENAME_POLICY", "OCR_IMAGE_FORMAT")
         p = os.path.join(CONFIG_DIR, "box_config.json")
         merged = {}
@@ -3587,8 +3597,71 @@ HTML = r"""<!doctype html>
   .eye-care #hint { background:#EAF3E8; }
   .eye-care #toolbar { background:#EAF3E8 !important; }
   .eye-care .gear:hover, .eye-care .logbtn:hover { background:#DCEBD9; }
-  .gear.eyecare-on { background:#2E7D32; color:#fff; border-color:#2E7D32; }
-  .gear.eyecare-on:hover { filter:brightness(.95); }
+  /* 深色模式：深灰蓝系 UI 外壳，画布区报纸图片保持原色不变（与护眼模式同一约束） */
+  .dark {
+    --bg:#15181d; --card:#1e2229; --bd:#38404b; --ink:#dfe4ea; --mut:#9aa4b2;
+    --pri:#6ea8fe; --ok:#5dd39e; --err:#ff8080; --warn:#e8b923;
+    --logbg:#171b20; --logink:#cfd6e0;
+  }
+  .dark .left, .dark #canvasWrap, .dark #canvasHost { background:#15181d; }
+  .dark #zoomBar, .dark #pageBar { background:rgba(30,34,41,.96); }
+  .dark #cv { background:#1e2229; }
+  .dark #cv.placeholder { background:#1a1e24; }
+  .dark #hint { background:#1e2229; }
+  .dark input, .dark select, .dark textarea { background:#222832; color:var(--ink); }
+  .dark input:focus, .dark select:focus, .dark textarea:focus { outline-color:rgba(110,168,254,.45); }
+  .dark button.sec { background:#2a3039; color:var(--ink); border-color:var(--bd); }
+  .dark button.sec:hover { background:#353d48; }
+  .dark button.ghost { background:#232932; color:var(--ink); border-color:var(--bd); }
+  .dark button.ghost:hover { background:#2e3540; }
+  .dark .gear:hover, .dark .logbtn:hover, .dark .logbtn.active { background:#2a3039; }
+  .dark .gear.theme-on { background:#3b6fc4; color:#fff; border-color:#3b6fc4; }
+  /* inline style 优先级高于 class，以下几处必须 !important */
+  .dark #toolbar { background:#222832 !important; }
+  .dark span[style*="color:#475569"] { color:var(--ink) !important; }
+  .dark #modePan { background:#2a3039 !important; color:var(--ink) !important; border-color:var(--bd) !important; }
+  .dark span[style*="background:#eef1f4"] { background:#2a3039 !important; }
+  .dark mark[style*="#fde68a"] { background:#6b5a1f !important; color:#ffe9a8 !important; }
+  .dark #vpnTip { background:#3a2f1c; border-bottom-color:#5a4a2a; color:#e8c98a; }
+  .dark #vpnTip b { color:#f5d99b; }
+  .dark #vpnTip .vpn-x { border-color:#5a4a2a; color:#e8c98a; }
+  .dark #vpnTip .vpn-x:hover { background:#4a3c24; }
+  .dark .flow-num { background:#2a3b5c; color:var(--pri); }
+  .dark .logline + .logline { border-top-color:#2a3039; }
+  .dark .logline .ts { color:#7e8895; }
+  .dark .logline.lvl-cmd .msg { color:#8ab4ff; }
+  .dark .logline.lvl-ok .msg { color:#6ee7a8; }
+  .dark .logline.lvl-error .msg { color:#ff9b9b; }
+  .dark .logline.lvl-warn .msg { color:#ffbf7a; }
+  .dark #boxList .box { background:#222832; }
+  .dark #boxList .box.sel { background:#253755; }
+  .dark #boxList .bx-page { background:#2a3039; color:var(--mut); }
+  .dark #resultList .card.fail { background:#3a2426; border-color:#8a3f3a; }
+  .dark #resultList .card.fail .failbar { background:#4a2c2e; color:#ffb0aa; border-color:#7a4040; }
+  .dark #resultList .card .hd .loc, .dark #resultList .card .hd .exp { background:#2a3039; color:var(--mut); }
+  .dark ::highlight(mohen-boxfocus) { background-color:#6b5a1f; color:#ffe9a8; }
+  .dark #resultList .ta-wrap .hl-layer .hl-band { background:rgba(160,140,60,.55); }
+  .dark .kbd { background:#2a3039; }
+  .dark .src-list-wrap { background:#222832; }
+  .dark .src-list-head .src-head-btn.sec { background:#2a3039; color:var(--ink); border-color:var(--bd); }
+  .dark .src-list-head .src-head-btn.sec:hover { background:#353d48; }
+  .dark .src-list .item .ord { background:#38404b; color:var(--ink); }
+  .dark .src-list .item .ops .mv { background:#2a3039; color:var(--ink); }
+  .dark .src-list .item:hover { background:#2a3039; }
+  .dark .src-list .item.dragging { background:#2c4463; }
+  .dark .src-list .item.sel { background:#253755; }
+  .dark .prompt-area { background:#1a1e24; }
+  .dark .drawer-close:hover, .dark .sheet-close:hover { background:#2a3039; }
+  .dark .set-group { background:#222832; }
+  .dark .filter-row select { background:#222832; }
+  .dark .usage-table th { background:#222832; }
+  .dark .modal-card { background:#1e2229; }
+  /* 数据存盘位置只读条：内联 background:var(--panel2,#f3f4f6) 因 --panel2 未定义而回退浅灰，须 !important 覆盖 */
+  .dark #dataDirActual { background:#222832 !important; color:var(--mut) !important; }
+  .dark input[type=checkbox] { accent-color:var(--pri); }
+  /* 主题按钮：护眼/深色两态高亮；样式与原 eyecare-on 等价 */
+  .gear.theme-on { background:#2E7D32; color:#fff; border-color:#2E7D32; }
+  .gear.theme-on:hover { filter:brightness(.95); }
   * { box-sizing: border-box; }
   body { margin:0; background:var(--bg); color:var(--ink);
          font-family: -apple-system,"Segoe UI","Microsoft YaHei",sans-serif; font-size:14px; }
@@ -3899,7 +3972,7 @@ HTML = r"""<!doctype html>
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 14a9 9 0 0 1 18 0"/><line x1="12" y1="14" x2="16" y2="9"/><circle cx="12" cy="14" r="1" fill="currentColor"/><line x1="3" y1="20" x2="21" y2="20"/></svg>
       用量统计
     </button>
-    <button class="gear" id="eyeBtn" aria-label="护眼模式" title="护眼模式（柔和豆沙绿，不改动画布图片）">👁 护眼</button>
+    <button class="gear" id="themeBtn" aria-label="界面主题" title="界面主题（点击切换：普通 → 护眼 → 深色；均不改动画布图片）">☀ 普通</button>
     <button class="gear" id="gearBtn">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h0a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h0a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v0a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
       设置
@@ -4432,16 +4505,29 @@ function fillCfgInputs(v){
   const rp=$('cfgRenamePolicy'); if(rp) rp.value = (v.RENAME_POLICY||'auto');
   const kt=$('cfgKeepTraditional'); if(kt) kt.checked = ((v.KEEP_TRADITIONAL||'false').toLowerCase()==='true');
   const dd=$('cfgDataDir'); if(dd) dd.value = (v.DATA_DIR||'');
-  applyEyeCare((v.EYE_CARE||'false').toLowerCase()==='true', false);
+  applyTheme(v.THEME || (((v.EYE_CARE||'false').toLowerCase()==='true')?'eye':'light'), false);
 }
-function applyEyeCare(on, save){
-  document.body.classList.toggle('eye-care', !!on);
-  const b=$('eyeBtn'); if(b){ b.classList.toggle('eyecare-on', !!on); b.textContent = on ? '👁 护眼·开' : '👁 护眼'; }
+// 三主题：light 普通 / eye 护眼 / dark 深色。老配置无 THEME 时按 EYE_CARE 回退，保证升级后视觉不变。
+const THEME_LABEL = {light:'☀ 普通', eye:'👁 护眼', dark:'🌙 深色'};
+const THEME_NEXT  = {light:'eye', eye:'dark', dark:'light'};
+function applyTheme(theme, save){
+  const t = (theme==='eye'||theme==='dark') ? theme : 'light';
+  document.body.classList.toggle('eye-care', t==='eye');
+  document.body.classList.toggle('dark', t==='dark');
+  const b=$('themeBtn');
+  if(b){ b.classList.toggle('theme-on', t!=='light'); b.textContent = THEME_LABEL[t];
+         b.title = '界面主题：'+THEME_LABEL[t]+'（点击切换；均不改动画布图片）'; }
+  // 占位画布底色是画进 canvas 像素的，切主题后必须重绘，否则保留上一主题的白底
+  if(!img && typeof drawPlaceholder === 'function') drawPlaceholder();
   if(save){
-    fetch('/api/config/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({EYE_CARE: on?'true':'false'})}).catch(()=>{});
+    fetch('/api/config/save',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({THEME:t, EYE_CARE:(t==='eye')?'true':'false'})}).catch(()=>{});
   }
 }
-const _eye=$('eyeBtn'); if(_eye) _eye.onclick=()=>applyEyeCare(!document.body.classList.contains('eye-care'), true);
+const _theme=$('themeBtn'); if(_theme) _theme.onclick=()=>{
+  const cur = document.body.classList.contains('dark')?'dark':(document.body.classList.contains('eye-care')?'eye':'light');
+  applyTheme(THEME_NEXT[cur], true);
+};
 
 // ---------- 主页顶部提示：建议关闭网络代理 / VPN（可关闭，记忆在 localStorage） ----------
 // 提示条占位高度由实测回填到 .wrap，避免窗口变窄换行时撑破视口（.wrap 原为 calc(100vh - 56px)）。
@@ -4517,10 +4603,11 @@ function resizeCanvas(){ const wrap=$('canvasWrap'); const availW=Math.max(1,wra
 window.addEventListener('resize',()=>{ userZoom=1; resizeCanvas(); draw(); updateZoomBar(); });
 function setZoom(z){ userZoom=Math.max(ZOOM_MIN,Math.min(ZOOM_MAX,z)); resizeCanvas(); draw(); updateZoomBar(); }
 function updateZoomBar(){ const el=$('zoomPct'); if(el)el.textContent=Math.round(userZoom*100)+'%'; }
-function drawPlaceholder(){ if(img)return; ctx.clearRect(0,0,cv.width,cv.height); ctx.fillStyle=document.body.classList.contains('eye-care')?'#F2F8F1':'#f8fafc'; ctx.fillRect(0,0,cv.width,cv.height);
-  ctx.strokeStyle='#cbd5e1'; ctx.setLineDash([8,6]); ctx.strokeRect(PAD,PAD,cv.width-2*PAD,cv.height-2*PAD); ctx.setLineDash([]);
-  ctx.fillStyle='#94a3b8'; ctx.textAlign='center'; ctx.font='15px "Microsoft YaHei",sans-serif';
-  ctx.fillStyle='#64748b'; ctx.font='13px "Microsoft YaHei",sans-serif';
+function drawPlaceholder(){ if(img)return; const _dark=document.body.classList.contains('dark'), _eye=document.body.classList.contains('eye-care');
+  ctx.clearRect(0,0,cv.width,cv.height); ctx.fillStyle=_dark?'#1e2229':(_eye?'#F2F8F1':'#f8fafc'); ctx.fillRect(0,0,cv.width,cv.height);
+  ctx.strokeStyle=_dark?'#38404b':(_eye?'#b9cfb7':'#cbd5e1'); ctx.setLineDash([8,6]); ctx.strokeRect(PAD,PAD,cv.width-2*PAD,cv.height-2*PAD); ctx.setLineDash([]);
+  ctx.textAlign='center'; ctx.font='13px "Microsoft YaHei",sans-serif';
+  ctx.fillStyle=_dark?'#9aa4b2':(_eye?'#4a6b52':'#64748b');
   ctx.fillText('加载整版报纸原图后，即可鼠标拖拽框选文章区域',cv.width/2,cv.height/2+20); ctx.textAlign='left'; }
 function globalBoxIndex(i){
   const idx=pageOrder.indexOf(srcName);
@@ -6747,7 +6834,8 @@ function collectCfg(){
   const cfSel=$('cfgCitationFormat'); if(cfSel) d.CITATION_FORMAT=cfSel.value||'gb7714';
   const rp=$('cfgRenamePolicy'); if(rp) d.RENAME_POLICY=rp.value||'auto';
   const kt=$('cfgKeepTraditional'); if(kt) d.KEEP_TRADITIONAL=kt.checked?'true':'false';
-  d.EYE_CARE = document.body.classList.contains('eye-care')?'true':'false';
+  d.THEME = document.body.classList.contains('dark')?'dark':(document.body.classList.contains('eye-care')?'eye':'light');
+  d.EYE_CARE = (d.THEME==='eye')?'true':'false';
   const dd=$('cfgDataDir'); if(dd) d.DATA_DIR=dd.value.trim();
   return d;
 }
