@@ -230,7 +230,7 @@ except Exception as _e:
     # pythonnet 真正初始化在 webview.start() 里（见文件末尾，那里也做了兜底）。
     _startup_fail(f"{type(_e).__name__}: {_e}")
 
-VERSION = "4.1.6"
+VERSION = "4.17"
 
 # ---------- OCR 服务商（豆包 / 千问 自由切换） ----------
 # 每个服务商独立保存一组凭据（API Key / Base URL / 模型名），切换后各自记住，
@@ -868,6 +868,27 @@ def _translate_api_error(detail, status_code=None):
                 "请先在设置里逐字核对 Base URL 全文（豆包为 https://ark.cn-beijing.volces.com/api/v3），"
                 "再关闭系统代理与 VPN 全局模式后重试。\n"
                 "原始返回：" + (_raw or "（空）"))
+    # 欠费 / 余额不足：百炼(DashScope) 欠费返回 HTTP 400 + Arrearage，报文中没有 quota/forbidden，
+    # 旧逻辑会落到末尾通用 400 分支，把整段英文 JSON 原样显示，普通用户看不懂。
+    # 必须放在 403 额度分支之前：欠费报文偶尔带 quota 字样，不能被误判成「免费额度用完」。
+    if ("arrearage" in d or "overdue-payment" in d or "overdue_payment" in d
+            or "account is in good standing" in d or "insufficient balance" in d
+            or "balance is not enough" in d or "欠费" in d or "余额不足" in d):
+        # 报文可能在 request_id 处被截断，json.loads 会失败；先用字符串切出 message 关键句。
+        _orig = ""
+        if '"message"' in (detail or ""):
+            _seg = detail.split('"message"', 1)[1]
+            if ":" in _seg:
+                _seg = _seg.split(":", 1)[1].lstrip()
+            if _seg.startswith('"'):
+                _seg = _seg[1:]
+            _orig = _seg.split('"', 1)[0]
+        if not _orig:
+            _orig = (detail or "")[:200]
+        return ("【账号欠费，本次未识别】当前 OCR 服务商账号余额不足或已欠费，请求被拒绝。\n"
+                "请到对应平台控制台充值 / 检查账号状态，充值后重新识别即可。\n"
+                "本次结果未写入，上一次成功识别的内容仍保留在下方。\n"
+                "服务商原文：" + _orig[:200])
     # 额度 / 免费额度耗尽（最常见，用户易误以为程序坏了）
     if (code == 403 or "forbidden" in d or "free quota" in d or "freeter" in d
             or "free tier" in d or "allocationquota" in d or "quota" in d):
@@ -3672,6 +3693,7 @@ HTML = r"""<!doctype html>
      现改为在外层 #canvasHost（定位参照、不滚动）里绝对定位，滚动与缩放都影响不到它们。 */
   #canvasHost { position:relative; flex:1 1 auto; min-height:0; display:flex; background:#eef1f5; }
   #canvasWrap { flex:1 1 auto; min-width:0; min-height:0; overflow:auto; background:#eef1f5; }
+  #canvasWrap.drag-over { box-shadow:inset 0 0 0 3px var(--pri); }
   #zoomBar { position:absolute; top:12px; left:12px; z-index:10;
              display:flex; align-items:center; gap:6px; background:rgba(255,255,255,0.95);
              padding:6px 10px; border-radius:8px; border:1px solid var(--bd); box-shadow:0 2px 8px rgba(0,0,0,.08); }
@@ -3936,7 +3958,15 @@ HTML = r"""<!doctype html>
 
   @media (max-width: 768px) {
     .drawer { width:100vw; }
-    .right { flex:0 0 100vw; }
+    /* 窄窗口：左侧保留一小条画布，既方便粘贴截图，也能把图片直接拖进画布 */
+    .left { flex:0 0 clamp(120px, 22vw, 180px); }
+    .right { flex:1 1 auto; min-width:0; }
+    /* 窄条内不显示浮动缩放/翻页栏、交互工具栏和底部流程提示，避免遮挡拖放区 */
+    #toolbar, #zoomBar, #pageBar, #hint { display:none; }
+    /* 顶栏只留功能按钮，避免标题与配置文字被挤成竖排并产生横向滚动条 */
+    .topbar h1, .topbar .cfg { display:none; }
+    .headright { gap:6px; }
+    .headright button { padding:8px 9px; }
   }
   /* 结果编辑框右键菜单 */
   #ctxMenu { position:fixed; z-index:9999; background:var(--card); border:1px solid var(--bd); border-radius:6px; box-shadow:0 4px 12px rgba(0,0,0,.15); padding:4px 0; display:none; min-width:110px; }
@@ -4606,9 +4636,13 @@ function updateZoomBar(){ const el=$('zoomPct'); if(el)el.textContent=Math.round
 function drawPlaceholder(){ if(img)return; const _dark=document.body.classList.contains('dark'), _eye=document.body.classList.contains('eye-care');
   ctx.clearRect(0,0,cv.width,cv.height); ctx.fillStyle=_dark?'#1e2229':(_eye?'#F2F8F1':'#f8fafc'); ctx.fillRect(0,0,cv.width,cv.height);
   ctx.strokeStyle=_dark?'#38404b':(_eye?'#b9cfb7':'#cbd5e1'); ctx.setLineDash([8,6]); ctx.strokeRect(PAD,PAD,cv.width-2*PAD,cv.height-2*PAD); ctx.setLineDash([]);
-  ctx.textAlign='center'; ctx.font='13px "Microsoft YaHei",sans-serif';
   ctx.fillStyle=_dark?'#9aa4b2':(_eye?'#4a6b52':'#64748b');
-  ctx.fillText('加载整版报纸原图后，即可鼠标拖拽框选文章区域',cv.width/2,cv.height/2+20); ctx.textAlign='left'; }
+  ctx.textAlign='center';
+  if(cv.width < 260){ ctx.font='12px "Microsoft YaHei",sans-serif'; ctx.fillText('拖入图片导入',cv.width/2,cv.height/2); ctx.textAlign='left'; return; }
+  ctx.font='13px "Microsoft YaHei",sans-serif';
+  ctx.fillText('加载整版报纸原图后，即可鼠标拖拽框选文章区域',cv.width/2,cv.height/2+20);
+  ctx.fillText('也可直接把图片文件拖到这里导入',cv.width/2,cv.height/2+46);
+  ctx.textAlign='left'; }
 function globalBoxIndex(i){
   const idx=pageOrder.indexOf(srcName);
   if(idx<0) return i+1;
@@ -5892,7 +5926,7 @@ function syncSelAll(){ const sa=$('selAll'); if(!sa) return; const chks=document
   const all=[...chks].every(c=>c.checked); const none=![...chks].some(c=>c.checked);
   sa.checked = all; sa.indeterminate = !all && !none; }
 function flashHint(msg){ alert(msg); }
-function runExtractAndGroup(){
+function runExtractAndGroup(autoStems){
   const btn = $('runExtractGroup');
   if(btn && btn.disabled){ return; }            // 防重：抽图中禁止再次触发（用户可能因慢而连点）
   if(btn){ btn.disabled = true; btn.textContent = '抽图中…'; }
@@ -5905,6 +5939,17 @@ function runExtractAndGroup(){
       fetch('/api/clear_source',{method:'POST'}).then(r=>r.json()).then(j2=>{
         refreshImageList();
         refreshSourceList();
+        if(Array.isArray(autoStems) && autoStems.length){
+          // 画布拖入图片的自动链路：按源文件 stem 匹配整版图（图片输入抽成同名 .jpg），直接载入画布
+          return fetch('/api/list_images?dir=cropped_hi').then(r=>r.json()).then(ij=>{
+            const picked=(ij.files||[]).filter(f=>autoStems.indexOf(f.replace(/\.[^.]+$/,''))>=0);
+            if(picked.length){
+              log('[拖入画布] 自动载入 '+picked.length+' 版：'+picked.join('、'));
+              return loadPagesByNames(picked);
+            }
+            log('[拖入画布] 抽图完成但未匹配到新整版图，请手动勾选载入。');
+          });
+        }
         // 抽图归档只是产出整版 PNG，不应自动载入工作集；清空旧工作集避免看起来像「自动载入」
         pageOrder=[]; crossResults={}; allPageData={}; navList=[]; pageIdx=-1; updatePageNav(); renderBoxList(); renderResults();
         log('[抽图并归档] 完成 ↑ source/ 已清空 '+(j2.count||0)+' 个源文件（整版原图与识别结果保留），整版列表已刷新。请勾选需要的整版后点击「载入」载入工作集。');
@@ -6281,9 +6326,11 @@ async function uploadBigFile(f){
   }
   return last===total;
 }
-$('importSourceIn').onchange=async e=>{
-  const files=Array.from(e.target.files||[]);
-  if(!files.length)return;
+// 导入文件公共入口：文件选择框与「拖入画布」共用，返回实际写入 source/ 的文件名列表
+async function importFiles(files){
+  files=Array.from(files||[]);
+  if(!files.length) return [];
+  const written=[];
   try{
     // 体积预检：先拦下必然撑爆内存 / 抽图必失败的超大文件，给出可处置的提示
     const tooBig=files.filter(f=>f.size>IMPORT_HARD_MAX);
@@ -6299,7 +6346,7 @@ $('importSourceIn').onchange=async e=>{
       if(f.size>IMPORT_SMALL_MAX){
         const mb=(f.size/1048576).toFixed(1);
         log('[导入文件] '+esc(f.name)+'（'+mb+' MB）走分块上传通道，共 '+Math.ceil(f.size/IMPORT_CHUNK)+' 块…');
-        try{ if(await uploadBigFile(f)){ okCount++; log('[导入文件] 已写入 source/：'+esc(f.name)+'（'+mb+' MB）'); } }
+        try{ if(await uploadBigFile(f)){ okCount++; written.push(f.name); log('[导入文件] 已写入 source/：'+esc(f.name)+'（'+mb+' MB）'); } }
         catch(err){ log('[导入文件] 失败（'+esc(f.name)+'）：'+(err&&err.message||err)); }
         continue;
       }
@@ -6308,15 +6355,65 @@ $('importSourceIn').onchange=async e=>{
       for(let i=0;i<bytes.length;i+=CH){ bin+=String.fromCharCode.apply(null, bytes.subarray(i,i+CH)); }
       const j=await (await fetch('/api/import_source',{method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify({files:[{name:f.name,data:btoa(bin)}]})})).json();
-      if(j.ok){ okCount+=j.count; log('[导入文件] 已写入 '+j.count+' 个文件到 source/：'+(j.written.join(', ')||'(无)')); }
+      if(j.ok){ okCount+=j.count; (j.written||[]).forEach(n=>written.push(n)); log('[导入文件] 已写入 '+j.count+' 个文件到 source/：'+(j.written.join(', ')||'(无)')); }
       else log('[导入文件] 失败（'+esc(f.name)+'）：'+(j.error||''));
       await new Promise(res=>setTimeout(res,0));
     }
     log('[导入文件] 全部完成，共导入 '+okCount+' 个文件');
     refreshSourceList().then(fs=>{ if(fs&&fs.length){ document.querySelectorAll('.source-chk').forEach(c=>c.checked=true); syncSourceSelAll(); } });
   }catch(err){ log('导入文件失败：'+(err&&err.message||err)); }
-  e.target.value='';
-};
+  return written;
+}
+$('importSourceIn').onchange=async e=>{ await importFiles(e.target.files); e.target.value=''; };
+
+// ---------- 拖入画布导入图片 ----------
+// WebView2 / WKWebView 默认会打开拖入的图片文件覆盖当前页面，必须 preventDefault 接管。
+// 仅接管文件拖放（含 Files / public.file-url 或 kind=file），列表内排序拖拽（text/plain）不受影响。
+(()=>{
+  const wrap=$('canvasWrap'); if(!wrap) return;
+  const _hasFiles=e=>{
+    try{
+      const dt=e.dataTransfer; if(!dt) return false;
+      const types=Array.from(dt.types||[]);
+      if(types.indexOf('Files')>=0 || types.indexOf('public.file-url')>=0) return true;
+      return Array.from(dt.items||[]).some(it=>it.kind==='file');
+    }catch(_){ return false; }
+  };
+  let depth=0;
+  const _off=()=>{ depth=0; wrap.classList.remove('drag-over'); };
+  wrap.addEventListener('dragenter',e=>{ if(!_hasFiles(e))return; e.preventDefault(); depth++; wrap.classList.add('drag-over'); });
+  wrap.addEventListener('dragover',e=>{ if(!_hasFiles(e))return; e.preventDefault(); try{ if(e.dataTransfer)e.dataTransfer.dropEffect='copy'; }catch(_){} wrap.classList.add('drag-over'); });
+  wrap.addEventListener('dragleave',e=>{ if(!_hasFiles(e))return; depth=Math.max(0,depth-1); if(!depth) wrap.classList.remove('drag-over'); });
+  wrap.addEventListener('drop',async e=>{
+    if(!_hasFiles(e)) return;
+    e.preventDefault(); _off();
+    const dt=e.dataTransfer;
+    let files=Array.from((dt&&dt.files)||[]);
+    if(!files.length && dt && dt.items){
+      files=Array.from(dt.items).filter(it=>it.kind==='file').map(it=>{ try{ return it.getAsFile(); }catch(_){ return null; } }).filter(Boolean);
+    }
+    if(!files.length) return;
+    const _isImg=f=>/\.(png|jpe?g|webp|bmp|tiff?|gif)$/i.test(f.name||'');
+    const imgs=files.filter(_isImg), others=files.filter(f=>!_isImg(f));
+    if(others.length) log('[拖入画布] 已跳过非图片文件：'+others.map(f=>f.name).join('、')+'（PDF 请点「导入文件」按钮）');
+    if(!imgs.length){ flashHint('只支持拖入图片文件（png/jpg/webp/bmp/tif/gif）；PDF 请点「导入文件」按钮。'); return; }
+    if($('runExtractGroup') && $('runExtractGroup').disabled){ flashHint('正在抽图，请等本次完成后再拖入。'); return; }
+    log('[拖入画布] 收到 '+imgs.length+' 个图片文件：'+imgs.map(f=>f.name).join('、'));
+    try{
+      const before=await refreshSourceList();
+      const hadOther=Array.isArray(before) && before.length>0;
+      const w=await importFiles(imgs);
+      if(!w || !w.length){ log('[拖入画布] 导入失败，未写入任何文件。'); return; }
+      const stems=w.map(f=>f.replace(/\.[^.]+$/,''));
+      if(hadOther){
+        log('[拖入画布] 已导入 '+w.length+' 个文件到 source/；因 source/ 中原有其他待处理文件，请点「抽图并归档」后再载入。');
+        return;
+      }
+      log('[拖入画布] 已导入 '+w.length+' 个文件，自动抽图并载入…');
+      runExtractAndGroup(stems);
+    }catch(err){ log('[拖入画布] 失败：'+(err&&err.message||err)); }
+  });
+})();
 $('importClipboard').onclick=async ()=>{
   log('[粘贴截图] 正在读取剪贴板图像…');
   try{
@@ -6482,35 +6579,38 @@ $('mergeSel').onchange=e=>{ mergeMode=e.target.value; updatePageNav();
   // 若已识别过，切换模式后立即按新模式重算跨页视图（否则 crossResults 仍为旧模式聚合，结果面板会错乱/空白）
   if(Object.keys(crossResults).length){ const cts=aggregateCrossTargets(); crossResults={}; for(const ct of cts){ crossResults[ct.key]=mergeCrossTarget(ct); } }
   renderResults(); };
-// 载入：读取勾选的整版，按勾选顺序批量载入为工作集（pageOrder）
-$('loadCropped').onclick=async ()=>{
-  let chks=[...document.querySelectorAll('.src-chk:checked')];
-  if(!chks.length){ alert('请先在上方勾选要载入的整版原图（或用「全选」）。'); return; }
+// 载入公共入口：按整版文件名列表载入为工作集（pageOrder），勾选按钮与拖入自动载入共用
+async function loadPagesByNames(names){
+  names=(names||[]).filter(Boolean);
+  if(!names.length){ alert('请先在上方勾选要载入的整版原图（或用「全选」）。'); return false; }
   // 先强制刷新列表，避免 pageList 陈旧（如抽图后未刷新导致只载到旧图）
   try{
-    const checkedNames = new Set(chks.map(c=>c.value));
+    const want = new Set(names);
     const j=await fetch('/api/list_images?dir=cropped_hi').then(r=>r.json());
     pageList=j.files||[];
     renderSrcList();
-    // 刷新会重建 DOM，按之前勾选的文件名恢复勾选状态
-    document.querySelectorAll('.src-chk').forEach(c=>{ c.checked = checkedNames.has(c.value); });
+    // 刷新会重建 DOM，按目标文件名恢复勾选状态
+    document.querySelectorAll('.src-chk').forEach(c=>{ c.checked = want.has(c.value); });
     syncSelAll();
-    chks=[...document.querySelectorAll('.src-chk:checked')];
+    names = names.filter(n=>pageList.indexOf(n)>=0);
   }catch(e){ /* 失败沿用现有 */ }
-  if(!chks.length){ alert('cropped_hi/ 下没有可载入的 PNG，请先抽图并归档。'); return; }
+  if(!names.length){ alert('cropped_hi/ 下没有可载入的 PNG，请先抽图并归档。'); return false; }
   allPageData=allPageData||{}; pageOrder=[]; crossResults={};
-  chks.forEach(c=>{ const pname=c.value.replace(/\.[^.]+$/,'');
+  names.forEach(f=>{ const pname=f.replace(/\.[^.]+$/,'');
     if(!allPageData[pname]) allPageData[pname]={boxes:[],results:{}}; // 已画框的版保留，不覆盖
     pageOrder.push(pname); });
-  navList = chks.map(c=>c.value); // 导航（翻页）范围限定为本次勾选载入的整版，避免翻到未载入的图
+  navList = names.slice(); // 导航（翻页）范围限定为本次载入的整版，避免翻到未载入的图
   const verb = mergeMode==='cross' ? '跨页模式·按阅读顺序合并' : '单页模式·每版独立';
   log('[载入] 已载入 '+pageOrder.length+' 版（'+verb+'）：'+pageOrder.map(n=>'\n  · '+n).join('')+'\n正在显示 '+pageOrder[0]+'，可翻页查看其余各版。');
-  const firstIdx = navList.findIndex(f=>f===chks[0].value);
+  const firstIdx = navList.indexOf(names[0]);
   if(firstIdx>=0) gotoPage(firstIdx);
-  else { alert('未找到首个勾选图片：'+chks[0].value); return; }
+  else { alert('未找到首个勾选图片：'+names[0]); return false; }
   renderBoxList(); renderResults();
   refreshSourceList();
-};
+  return true;
+}
+// 载入：读取勾选的整版，按勾选顺序批量载入为工作集（pageOrder）
+$('loadCropped').onclick=()=>loadPagesByNames([...document.querySelectorAll('.src-chk:checked')].map(c=>c.value));
 
 // ---------- 抽屉（设置 / 用量统计 / 提示词） ----------
 const mask=$('drawerMask'); const drawer=$('drawer'); const usageDrawer=$('usageDrawer'); const promptDrawer=$('promptDrawer'); const sortDrawer=$('sortDrawer');
